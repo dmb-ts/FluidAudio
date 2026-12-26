@@ -958,6 +958,41 @@ public actor CoherePipeline {
         return max(0, min(maxNewTokens + promptCount - 1, cacheLength))
     }
 
+    /// One decoder step of `tokenLogProbabilities`: feed `token` at `position`, read every target.
+    struct ScoringStep {
+        let position: Int
+        let token: Int
+        var targets: [Int] = []
+    }
+
+    /// The steps that score `sequences` after `prompt`, and for each token of each sequence the
+    /// step that predicts it and its index in that step's `targets`. Sorting puts sequences with a
+    /// common beginning next to each other, the shorter first, so each one continues from the cache
+    /// slots the previous one left.
+    static func scoringSteps(
+        prompt: [Int], sequences: [[Int]]
+    ) -> (steps: [ScoringStep], paths: [[(step: Int, target: Int)]]) {
+        var steps: [ScoringStep] = []
+        var paths = [[(step: Int, target: Int)]](repeating: [], count: sequences.count)
+        var previous: (tokens: [Int], path: [Int]) = ([], [])
+        for index in sequences.indices.sorted(by: { sequences[$0].lexicographicallyPrecedes(sequences[$1]) }) {
+            let tokens = prompt + sequences[index]
+            let shared = zip(previous.tokens, tokens).prefix { $0 == $1 }.count
+            // path[n] is the step that feeds tokens[n]; the last token is only predicted.
+            var path = Array(previous.path.prefix(shared))
+            for position in path.count..<(tokens.count - 1) {
+                path.append(steps.count)
+                steps.append(ScoringStep(position: position, token: tokens[position]))
+            }
+            for (step, target) in zip(path.dropFirst(prompt.count - 1), sequences[index]) {
+                paths[index].append((step, steps[step].targets.count))
+                steps[step].targets.append(target)
+            }
+            previous = (tokens, path)
+        }
+        return (steps, paths)
+    }
+
     /// Everything a window decode needs besides its audio, resolved once per call
     /// so serial and concurrent windows run with identical settings.
     struct WindowSettings: Sendable, Hashable {
@@ -1015,6 +1050,68 @@ public actor CoherePipeline {
         return try await Self.transcribeWindow(
             audio: audio, models: models, settings: settings, melConfig: melExtractor.config, label: nil
         ).result
+    }
+
+    /// Natural log probability of every token in `sequences`, given the audio, the prompt and the
+    /// tokens before it: `result[i][n]` belongs to `sequences[i][n]`.
+    ///
+    /// Each sequence is the window's output from its first token, in ids of
+    /// `LoadedModels.vocabulary` (e.g. `TranscriptionResult.tokenIds` with some tokens replaced),
+    /// and may stop early. Append `CohereAsrConfig.SpecialTokens.eosToken`, which `tokenIds` leaves
+    /// out, to score the end of the transcript too. Shared beginnings are reused, so pass all
+    /// variants of a window in one call. `language` and `transcriptMode` should match the
+    /// transcription; `repetitionPenalty` and `noRepeatNgram` are not applied. Audio beyond 35 s is
+    /// cut off as in `transcribe`.
+    ///
+    /// Throws `CohereAsrError.invalidInput` for a token id outside the vocabulary, a sequence that
+    /// does not fit the KV cache, or audio too short for mel features.
+    public func tokenLogProbabilities(
+        audio: [Float],
+        sequences: [[Int]],
+        models: LoadedModels,
+        language: CohereAsrConfig.Language? = .english,
+        transcriptMode: CohereAsrConfig.TranscriptMode = .verbatim
+    ) async throws -> [[Float]] {
+        let prompt = try models.model.promptSequence(language: language, mode: transcriptMode)
+        let capacity = Self.resolveMaxNewTokens(
+            requested: nil, cacheLength: models.cacheLength, promptCount: prompt.count)
+        for tokens in sequences {
+            guard tokens.count <= capacity else {
+                throw CohereAsrError.invalidInput(
+                    "Sequence of \(tokens.count) tokens exceeds the \(capacity) that fit the KV cache")
+            }
+            if let unknown = tokens.first(where: { models.vocabulary[$0] == nil }) {
+                throw CohereAsrError.invalidInput("Token id \(unknown) is not in the vocabulary")
+            }
+        }
+
+        let melOut = melExtractor.compute(audio: audio)
+        let (paddedMel, featureLength) = CohereMelSpectrogram.padOrTruncate(
+            mel: melOut.mel, validFrames: melOut.validFrames, fixedFrames: 3_500)
+        guard featureLength > 0 else {
+            throw CohereAsrError.invalidInput("Audio too short to extract mel features")
+        }
+        let encoded = try await Self.runEncoder(
+            paddedMel: paddedMel, featureLength: featureLength, encoder: models.encoder, model: models.model)
+
+        let (steps, paths) = Self.scoringSteps(prompt: prompt, sequences: sequences)
+        let decoded = try await Self.decodeCacheExternal(
+            encoderHidden: encoded.hidden,
+            encoderValidFrames: encoded.encoderValidFrames,
+            prompt: prompt,
+            maxNewTokens: 0,
+            repetitionPenalty: 1,
+            noRepeatNgram: 0,
+            decoder: models.decoder,
+            numLayers: models.numDecoderLayers,
+            kvHeads: models.numKVHeads,
+            headDim: models.headDim,
+            cacheLength: models.cacheLength,
+            cacheDType: models.cacheDataType,
+            useStaticSelfMask: models.decoderVariant.usesStaticSelfMask,
+            crossKV: models.crossKV,
+            scoringSteps: steps)
+        return paths.map { path in path.map { decoded.logProbabilities[$0.step][$0.target] } }
     }
 
     /// One window's result plus, for `transcribeLong`'s stitching, which
@@ -1983,6 +2080,8 @@ public actor CoherePipeline {
         let tokens: [Int]
         /// The loop ran out of budget before the model emitted EOS.
         let hitCap: Bool
+        /// Per scoring step, one per target; empty when transcribing.
+        let logProbabilities: [[Float]]
     }
 
     private static func decodeCacheExternal(
@@ -1999,7 +2098,8 @@ public actor CoherePipeline {
         cacheLength: Int,
         cacheDType: MLMultiArrayDataType,
         useStaticSelfMask: Bool,
-        crossKV: MLModel? = nil
+        crossKV: MLModel? = nil,
+        scoringSteps: [ScoringStep]? = nil
     ) async throws -> DecodeOutput {
         // One pool per window around the caches, masks and feature wrappers
         // the loop sets up once; each step drains its own pool inside (#1245).
@@ -2018,7 +2118,8 @@ public actor CoherePipeline {
                 cacheLength: cacheLength,
                 cacheDType: cacheDType,
                 useStaticSelfMask: useStaticSelfMask,
-                crossKV: crossKV)
+                crossKV: crossKV,
+                scoringSteps: scoringSteps)
         }
     }
 
@@ -2057,7 +2158,8 @@ public actor CoherePipeline {
         cacheLength: Int,
         cacheDType: MLMultiArrayDataType,
         useStaticSelfMask: Bool,
-        crossKV: MLModel?
+        crossKV: MLModel?,
+        scoringSteps: [ScoringStep]?
     ) throws -> DecodeOutput {
         let cacheShape: [NSNumber] = [
             1,
@@ -2183,8 +2285,19 @@ public actor CoherePipeline {
         // so the fast path is taken exactly when both helpers would be no-ops.
         let needsPenalties = repetitionPenalty != 1.0 || noRepeatNgram > 0
         var logitBuf: [Float] = []
+        var logProbabilities: [[Float]] = []
 
-        for step in 0..<effectiveMax {
+        for index in 0..<(scoringSteps?.count ?? effectiveMax) {
+            let scoring = scoringSteps?[index]
+            let step = scoring?.position ?? index
+            if let scoring {
+                currentToken = scoring.token
+                // Going back is safe: a step changes only its own slot, so both cache banks still
+                // hold the shared beginning. Hide the later slots.
+                if let mask = staticSelfMask {
+                    Self.fill(mask, range: step..<cacheLength, with: Self.maskedValue)
+                }
+            }
             // A cancelled transcription stops between steps instead of
             // finishing the window (#1237).
             try Task.checkCancellation()
@@ -2271,12 +2384,18 @@ public actor CoherePipeline {
                         vCaches[i] = vOut
                     }
                 }
-                if step < prompt.count - 1 {
+                if scoring == nil, step < prompt.count - 1 {
                     // Prompt-feeding step: output logits are discarded and the next input is forced.
                     return prompt[step + 1]
                 }
                 guard let logits = out.featureValue(for: "logits")?.multiArrayValue else {
                     throw CohereAsrError.decodingFailed("Decoder output missing 'logits'")
+                }
+                if let scoring {
+                    Self.copyLogitsFloat32(logits, into: &logitBuf)
+                    let row = CohereWordAligner.logSoftmaxRows(logitBuf, frames: 1, vocabSize: logitBuf.count)
+                    logProbabilities.append(scoring.targets.map { row[$0] })
+                    return currentToken
                 }
                 if !needsPenalties && logits.dataType == .float32 {
                     // Plain greedy: argmax straight off the output buffer, same
@@ -2301,6 +2420,7 @@ public actor CoherePipeline {
             // iteration once it has rotated into `currentToken`.
             allTokens.append(currentToken)
 
+            if scoringSteps != nil { continue }
             if step >= prompt.count - 1, nextToken == CohereAsrConfig.SpecialTokens.eosToken {
                 sawEos = true
                 break
@@ -2312,7 +2432,7 @@ public actor CoherePipeline {
             currentToken = nextToken
         }
 
-        return DecodeOutput(tokens: outputTokens, hitCap: !sawEos)
+        return DecodeOutput(tokens: outputTokens, hitCap: !sawEos, logProbabilities: logProbabilities)
     }
 
     /// Allocates `count` IOSurface-backed FP16 KV-cache `MLMultiArray`s with shape
