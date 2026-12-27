@@ -1064,7 +1064,7 @@ public actor CoherePipeline {
     /// cut off as in `transcribe`.
     ///
     /// Throws `CohereAsrError.invalidInput` for a token id outside the vocabulary, a sequence that
-    /// does not fit the KV cache, or audio too short for mel features.
+    /// does not fit the KV cache, audio too short for mel features, or `language: nil` on 03-2026.
     public func tokenLogProbabilities(
         audio: [Float],
         sequences: [[Int]],
