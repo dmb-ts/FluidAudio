@@ -784,7 +784,7 @@ enum CohereBenchmark {
                 --repetition-penalty <f>        CTRL-style penalty, 1.0 disables
                                                 (default: 1.1 for 03-2026, off for 2.0)
                 --no-repeat-ngram <n>           Forbid repeating n-grams, 0 disables
-                                                (default: 3 for 03-2026, off for 2.0)
+                                                (default: 16)
                 --transcript-mode <mode>        2.0 only: verbatim (default) or clean
                 --auto-language                 2.0 only: let the model detect the language
                                                 instead of passing the dataset's code

@@ -1032,9 +1032,9 @@ public actor CoherePipeline {
     /// Cohere Transcribe 2.0 detect the language (`<|unklang|>`, the upstream
     /// default); 03-2026 does not support detection and throws on `nil`.
     /// `transcriptMode` picks verbatim or clean output on 2.0 and is ignored
-    /// by 03-2026. `repetitionPenalty` / `noRepeatNgram` default to the
-    /// model's values (`CohereAsrConfig.Model.defaultRepetitionPenalty`,
-    /// `defaultNoRepeatNgram`): the 03-2026 anti-loop filters, none for 2.0.
+    /// by 03-2026. All models block repeated 16-token sequences by default.
+    /// Pass `noRepeatNgram: 0` to disable this filter. Only 03-2026 applies a
+    /// repetition penalty by default (1.1).
     public func transcribe(
         audio: [Float],
         models: LoadedModels,

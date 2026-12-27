@@ -428,7 +428,7 @@ enum CohereTranscribeCommand {
                 --repetition-penalty <f>        CTRL-style penalty, 1.0 disables
                                                 (default: 1.1 for 03-2026, off for 2.0)
                 --no-repeat-ngram <n>           Forbid repeating n-grams, 0 disables
-                                                (default: 3 for 03-2026, off for 2.0)
+                                                (default: 16)
                 --decoder-variant <v1..v5|v5-int8>
                                                 Decoder to load (default: v5-int8 for 2.0 Nano,
                                                 v5 for 2.0, v3 for 03-2026)

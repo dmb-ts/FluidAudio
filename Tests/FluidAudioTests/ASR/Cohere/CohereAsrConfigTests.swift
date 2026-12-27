@@ -195,14 +195,12 @@ final class CohereAsrConfigTests: XCTestCase {
         }
     }
 
-    func testAntiLoopFiltersDefaultOnlyForTheLegacyModel() {
-        // The 03-2026 port's penalties stay; 2.0 decodes plain greedy like upstream,
-        // so its verbatim mode can keep repeated words.
+    func testAntiLoopFilterDefaults() {
         XCTAssertEqual(CohereAsrConfig.Model.transcribeMarch2026.defaultRepetitionPenalty, 1.1)
-        XCTAssertEqual(CohereAsrConfig.Model.transcribeMarch2026.defaultNoRepeatNgram, 3)
+        XCTAssertEqual(CohereAsrConfig.Model.transcribeMarch2026.defaultNoRepeatNgram, 16)
         for model in [CohereAsrConfig.Model.transcribe2Nano, .transcribe2] {
             XCTAssertEqual(model.defaultRepetitionPenalty, 1.0)
-            XCTAssertEqual(model.defaultNoRepeatNgram, 0)
+            XCTAssertEqual(model.defaultNoRepeatNgram, 16)
         }
     }
 

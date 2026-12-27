@@ -212,18 +212,13 @@ public enum CohereAsrConfig {
         }
 
         /// Repetition penalty `CoherePipeline.transcribe` applies when the
-        /// caller passes none. The 03-2026 port added a 1.1 CTRL-style penalty
-        /// and a 3-gram blocker against decode loops; the 2.0 models decode
-        /// plain greedy upstream (`generation_config.json`) and their verbatim
-        /// mode has to be able to keep repeated words, so they default to none.
+        /// caller passes none. Only 03-2026 applies a CTRL-style penalty.
         public var defaultRepetitionPenalty: Float {
             self == .transcribeMarch2026 ? 1.1 : 1.0
         }
 
         /// No-repeat n-gram size applied when the caller passes none; 0 is off.
-        public var defaultNoRepeatNgram: Int {
-            self == .transcribeMarch2026 ? 3 : 0
-        }
+        public var defaultNoRepeatNgram: Int { 16 }
 
         /// Decoder prompt for one window. 03-2026 ignores `mode` and needs a
         /// language; 2.0 takes `<|verbatim|>`/`<|clean|>` and `<|unklang|>`

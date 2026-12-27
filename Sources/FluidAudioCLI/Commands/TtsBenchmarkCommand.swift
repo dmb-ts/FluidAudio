@@ -1564,8 +1564,7 @@ public enum TtsBenchmarkCommand {
                         audio: samples,
                         models: models,
                         language: language,
-                        repetitionPenalty: 1.1,
-                        noRepeatNgram: 3)
+                        repetitionPenalty: 1.1)
                     return r.text
                 },
                 cleanup: {}

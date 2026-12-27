@@ -36,7 +36,7 @@ prompt.
 | Decoder (ANE) | 0.34 s warm for a 16.9 s clip (table below) | ~2.5 ms per token | ~8.5 ms per token (Python harness) |
 | Release CLI, whole `transcribeLong` call (M5 Pro) | 16.9 s clip ~1.5 s (compute-units table below) | 23.7 s French clip 0.37–0.48 s (49–64x); 147 s English 1.7–2.3 s (63–85x); 107 s Japanese, pause chunks, 1.6–1.8 s (60–65x) | 23.7 s clip 1.70 s (14x); 147 s English 6.6 s (22x); 107 s Japanese 10.4 s (10x) |
 | Max RSS, release CLI, 3 calls (`/usr/bin/time -l`) | 7.4 GB (table below) | 80 MB | 4.2 GB |
-| Default anti-loop filters | repetition penalty 1.1, no-repeat 3-gram | none (plain greedy, as upstream) | none |
+| Default anti-loop filters | repetition penalty 1.1, no-repeat 16-gram | no-repeat 16-gram | no-repeat 16-gram |
 | Word timestamps | – | `wordTimings` (10 ms) from the CTC + word boundary heads, `cohere_encoder_v2` + `cohere_alignment_head` (51 MB FP32) | same, 81 MB heads |
 
 Both decoders are static 256-slot cache-external graphs (`DecoderVariant.v3`);
