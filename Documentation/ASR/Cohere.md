@@ -292,10 +292,12 @@ let totals = scores.map { $0.reduce(0, +) }
 
 - One call covers one window of up to 35 s, and shared beginnings are reused,
   so pass all variants together.
-- Each sequence starts at the window's first token. It may stop early, or end
-  with `CohereAsrConfig.SpecialTokens.eosToken`, which `tokenIds` leaves out.
-- Only compare values for the same audio and sequences with the same ending;
-  longer sequences tend to sum lower.
+- Use the same `language` and `transcriptMode` as for transcription.
+- Each sequence starts at the window's first token and may stop early.
+  To score the end of the transcript, append `CohereAsrConfig.SpecialTokens.eosToken`
+  if it fits in the KV cache. `tokenIds` omits this token.
+- Compare wordings that cover the same portion of the same audio. Longer
+  sequences tend to sum lower.
 - Choosing candidates, tokenizing them and setting thresholds is up to the
   caller.
 

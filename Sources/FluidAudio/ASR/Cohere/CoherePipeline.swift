@@ -959,7 +959,7 @@ public actor CoherePipeline {
     }
 
     /// One decoder step of `tokenLogProbabilities`: feed `token` at `position`, read every target.
-    struct ScoringStep {
+    struct ScoringStep: Sendable {
         let position: Int
         let token: Int
         var targets: [Int] = []
@@ -1057,8 +1057,8 @@ public actor CoherePipeline {
     ///
     /// Each sequence is the window's output from its first token, in ids of
     /// `LoadedModels.vocabulary` (e.g. `TranscriptionResult.tokenIds` with some tokens replaced),
-    /// and may stop early. Append `CohereAsrConfig.SpecialTokens.eosToken`, which `tokenIds` leaves
-    /// out, to score the end of the transcript too. Shared beginnings are reused, so pass all
+    /// and may stop early. To score the end of the transcript, append `CohereAsrConfig.SpecialTokens.eosToken`
+    /// if it fits in the KV cache. `tokenIds` omits this token. Shared beginnings are reused, so pass all
     /// variants of a window in one call. `language` and `transcriptMode` should match the
     /// transcription; `repetitionPenalty` and `noRepeatNgram` are not applied. Audio beyond 35 s is
     /// cut off as in `transcribe`.
@@ -1085,12 +1085,14 @@ public actor CoherePipeline {
             }
         }
 
+        guard melExtractor.validFrameCount(forSamples: audio.count) > 0 else {
+            throw CohereAsrError.invalidInput("Audio too short to extract mel features")
+        }
+        if sequences.allSatisfy(\.isEmpty) { return sequences.map { _ in [] } }
+
         let melOut = melExtractor.compute(audio: audio)
         let (paddedMel, featureLength) = CohereMelSpectrogram.padOrTruncate(
             mel: melOut.mel, validFrames: melOut.validFrames, fixedFrames: 3_500)
-        guard featureLength > 0 else {
-            throw CohereAsrError.invalidInput("Audio too short to extract mel features")
-        }
         let encoded = try await Self.runEncoder(
             paddedMel: paddedMel, featureLength: featureLength, encoder: models.encoder, model: models.model)
 
@@ -2285,23 +2287,24 @@ public actor CoherePipeline {
         // so the fast path is taken exactly when both helpers would be no-ops.
         let needsPenalties = repetitionPenalty != 1.0 || noRepeatNgram > 0
         var logitBuf: [Float] = []
-        var logProbabilities: [[Float]] = []
+        var logProbabilities = [[Float]](repeating: [], count: scoringSteps?.count ?? 0)
 
         for index in 0..<(scoringSteps?.count ?? effectiveMax) {
             let scoring = scoringSteps?[index]
             let step = scoring?.position ?? index
-            if let scoring {
-                currentToken = scoring.token
-                // Going back is safe: a step changes only its own slot, so both cache banks still
-                // hold the shared beginning. Hide the later slots.
-                if let mask = staticSelfMask {
-                    Self.fill(mask, range: step..<cacheLength, with: Self.maskedValue)
-                }
-            }
             // A cancelled transcription stops between steps instead of
             // finishing the window (#1237).
             try Task.checkCancellation()
-            if step < prompt.count { currentToken = prompt[step] }
+            if let scoring {
+                currentToken = scoring.token
+            } else if step < prompt.count {
+                currentToken = prompt[step]
+            }
+            // Going back is safe: a step changes only its own slot, so both cache banks still
+            // hold the shared beginning. Hide the later slots.
+            if scoring != nil, let mask = staticSelfMask {
+                Self.fill(mask, range: step..<cacheLength, with: Self.maskedValue)
+            }
 
             inputIdPtr[0] = Int32(currentToken)
             posIdPtr[0] = Int32(step)
@@ -2384,7 +2387,7 @@ public actor CoherePipeline {
                         vCaches[i] = vOut
                     }
                 }
-                if scoring == nil, step < prompt.count - 1 {
+                if step < prompt.count - 1 {
                     // Prompt-feeding step: output logits are discarded and the next input is forced.
                     return prompt[step + 1]
                 }
@@ -2394,7 +2397,10 @@ public actor CoherePipeline {
                 if let scoring {
                     Self.copyLogitsFloat32(logits, into: &logitBuf)
                     let row = CohereWordAligner.logSoftmaxRows(logitBuf, frames: 1, vocabSize: logitBuf.count)
-                    logProbabilities.append(scoring.targets.map { row[$0] })
+                    guard scoring.targets.allSatisfy({ row.indices.contains($0) }) else {
+                        throw CohereAsrError.decodingFailed("Token id outside the decoder logits")
+                    }
+                    logProbabilities[index] = scoring.targets.map { row[$0] }
                     return currentToken
                 }
                 if !needsPenalties && logits.dataType == .float32 {
@@ -2409,6 +2415,7 @@ public actor CoherePipeline {
                 Self.applyNoRepeatNgram(&logitBuf, history: allTokens, n: noRepeatNgram)
                 return Self.argmax(logitBuf)
             }
+            if scoring != nil { continue }
             // Record the token that was actually consumed at this step:
             // a prompt token during prompt-feeding (model prediction discarded,
             // input is forced) and the previously-generated token afterwards.
@@ -2420,7 +2427,6 @@ public actor CoherePipeline {
             // iteration once it has rotated into `currentToken`.
             allTokens.append(currentToken)
 
-            if scoringSteps != nil { continue }
             if step >= prompt.count - 1, nextToken == CohereAsrConfig.SpecialTokens.eosToken {
                 sawEos = true
                 break
