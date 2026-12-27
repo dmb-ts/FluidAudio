@@ -15,6 +15,11 @@
 
 </div>
 
+> **Fork notes — Cohere Transcribe**
+>
+> - The anti-loop filters now include the current token in their history.
+> - All three Cohere models block repeated 16-token sequences by default. Set `noRepeatNgram: 0` to disable this filter.
+> - [`CoherePipeline.tokenLogProbabilities`](Documentation/ASR/Cohere.md#scoring-other-wordings) scores alternative transcripts against the same audio, including custom vocabulary candidates.
 
 FluidAudio is a Swift SDK for fully local, low-latency audio AI on Apple devices, with inference offloaded to the Apple Neural Engine (ANE), resulting in less memory and generally faster inference.
 
