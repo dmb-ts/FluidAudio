@@ -276,6 +276,31 @@ languages keep the sliding window.
 `TranscriptionResult` also exposes `encoderSeconds`, `decoderSeconds`,
 `alignmentSeconds` and `totalSeconds` for per-stage profiling.
 
+#### Scoring other wordings
+
+`tokenLogProbabilities` returns the log probability the model gives each token
+of a sequence you supply. Use it to compare the transcript with another
+wording, for example a name from a custom vocabulary:
+
+```swift
+// `transcript` and `variant` hold token ids: `result.tokenIds`, and a copy
+// with the tokens of one name replaced.
+let scores = try await pipeline.tokenLogProbabilities(
+    audio: samples, sequences: [transcript, variant], models: models, language: .english)
+let totals = scores.map { $0.reduce(0, +) }
+```
+
+- One call covers one window of up to 35 s, and shared beginnings are reused,
+  so pass all variants together.
+- Use the same `language` and `transcriptMode` as for transcription.
+- Each sequence starts at the window's first token and may stop early.
+  To score the end of the transcript, append `CohereAsrConfig.SpecialTokens.eosToken`
+  if it fits in the KV cache. `tokenIds` omits this token.
+- Compare wordings that cover the same portion of the same audio. Longer
+  sequences tend to sum lower.
+- Choosing candidates, tokenizing them and setting thresholds is up to the
+  caller.
+
 ### fp16 `pow` on the Neural Engine (#1242)
 
 The first 2.0 exports squared the RMSNorm input with the Core ML `pow` op in
