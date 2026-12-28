@@ -1035,6 +1035,7 @@ public actor CoherePipeline {
     /// by 03-2026. All models block repeated 16-token sequences by default.
     /// Pass `noRepeatNgram: 0` to disable this filter. Only 03-2026 applies a
     /// repetition penalty by default (1.1).
+    /// Pass `scoring` to compare alternatives after decoding, before releasing the window.
     public func transcribe(
         audio: [Float],
         models: LoadedModels,
@@ -1042,14 +1043,19 @@ public actor CoherePipeline {
         transcriptMode: CohereAsrConfig.TranscriptMode = .verbatim,
         maxNewTokens: Int? = nil,
         repetitionPenalty: Float? = nil,
-        noRepeatNgram: Int? = nil
+        noRepeatNgram: Int? = nil,
+        scoring: AlternativeScoring? = nil
     ) async throws -> TranscriptionResult {
         let settings = try WindowSettings(
             models: models, language: language, transcriptMode: transcriptMode,
             maxNewTokens: maxNewTokens, repetitionPenalty: repetitionPenalty, noRepeatNgram: noRepeatNgram)
-        return try await Self.transcribeWindow(
-            audio: audio, models: models, settings: settings, melConfig: melExtractor.config, label: nil
+        let samples = 0..<min(audio.count, Int(CohereAsrConfig.maxAudioSeconds) * CohereAsrConfig.sampleRate)
+        let result = try await Self.transcribeWindow(
+            audio: audio, models: models, settings: settings, melConfig: melExtractor.config, label: nil,
+            scoring: scoring.map { WindowScoring(callbacks: $0, sampleRange: samples, vocabulary: models.vocabulary) }
         ).result
+        scoring?.singleWindow(samples: samples, tokens: result.tokenIds.indices)
+        return result
     }
 
     /// Natural log probability of every token in `sequences`, given the audio, the prompt and the
@@ -1155,7 +1161,8 @@ public actor CoherePipeline {
         settings: WindowSettings,
         melConfig: CohereMelSpectrogram.Config,
         label: String?,
-        timeOffset: Double = 0
+        timeOffset: Double = 0,
+        scoring: WindowScoring?
     ) async throws -> WindowOutput {
         let total0 = CFAbsoluteTimeGetCurrent()
 
@@ -1192,7 +1199,7 @@ public actor CoherePipeline {
             cacheLength: models.cacheLength,
             cacheDType: models.cacheDataType,
             useStaticSelfMask: models.decoderVariant.usesStaticSelfMask,
-            crossKV: models.crossKV)
+            crossKV: models.crossKV, windowScoring: scoring)
         let decoderSecs = CFAbsoluteTimeGetCurrent() - dec0
         let prefix = label.map { "\($0): " } ?? ""
         if decoded.hitCap {
@@ -1261,12 +1268,16 @@ public actor CoherePipeline {
         melConfig: CohereMelSpectrogram.Config,
         label: String?,
         timeOffset: Double,
-        reuse: CohereWindowReuseCache?
+        reuse: CohereWindowReuseCache?,
+        scoring: AlternativeScoring?
     ) async throws -> WindowOutput {
+        let windowScoring = scoring.map {
+            WindowScoring(callbacks: $0, sampleRange: start..<(start + audio.count), vocabulary: models.vocabulary)
+        }
         guard let reuse else {
             return try await transcribeWindow(
                 audio: audio, models: models, settings: settings, melConfig: melConfig, label: label,
-                timeOffset: timeOffset)
+                timeOffset: timeOffset, scoring: windowScoring)
         }
         let lookup0 = CFAbsoluteTimeGetCurrent()
         let key = CohereWindowReuseCache.Key(
@@ -1277,7 +1288,7 @@ public actor CoherePipeline {
         }
         let output = try await transcribeWindow(
             audio: audio, models: models, settings: settings, melConfig: melConfig, label: label,
-            timeOffset: timeOffset)
+            timeOffset: timeOffset, scoring: windowScoring)
         await reuse.store(output, for: key)
         return output
     }
@@ -1378,6 +1389,7 @@ public actor CoherePipeline {
         let tokens: [Int]
         let wordTimings: [WordTiming]
         let tokenTimings: [TokenTiming]
+        let slices: [WindowSlice]
     }
 
     /// `stitchTokens` for whole windows: the token streams are joined as
@@ -1389,8 +1401,9 @@ public actor CoherePipeline {
     /// its text from the merged tokens (the prefix's head pieces and the
     /// suffix's tail pieces), as the stitched text spells it.
     static func stitchWindows(
-        _ windows: [(range: Range<Int>, output: WindowOutput)], vocabulary: [Int: String]
+        _ windows: [(range: Range<Int>, output: WindowOutput)], vocabulary: [Int: String], mapTokens: Bool = false
     ) -> StitchedWindows {
+        var slices: [WindowSlice] = []
         var tokens: [Int] = []
         var wordTimings: [WordTiming] = []
         var tokenTimings: [TokenTiming] = []
@@ -1404,6 +1417,7 @@ public actor CoherePipeline {
             let words = result.wordTimings ?? []
             let wordTokens = result.tokenTimings ?? []
             let count = min(ranges.count, words.count, wordTokens.count)
+            var skipped = 0
             var firstKept = 0
             var base = tokens.count
             if let previousEnd, previousEnd > window.range.lowerBound {
@@ -1418,7 +1432,8 @@ public actor CoherePipeline {
                 // Skip the suffix words that start before its cut.
                 while firstKept < count, ranges[firstKept].lowerBound < merge.suffixSkipped { firstKept += 1 }
                 tokens = merge.tokens
-                base = merge.prefixKept - merge.suffixSkipped
+                skipped = merge.suffixSkipped
+                base = merge.prefixKept - skipped
                 // A word split by the cut: respell it from the merged tokens.
                 if let last = timingRanges.last, last.upperBound > keepBelow {
                     var end = keepBelow
@@ -1438,6 +1453,26 @@ public actor CoherePipeline {
             } else {
                 tokens += result.tokenIds
             }
+            if mapTokens {
+                // A later seam can remove more than one earlier window's contribution.
+                let cut = base + skipped
+                while let last = slices.last, last.transcriptRange.upperBound > cut {
+                    slices.removeLast()
+                    let length = cut - last.transcriptRange.lowerBound
+                    if length > 0 {
+                        slices.append(
+                            WindowSlice(
+                                sampleRange: last.sampleRange, windowRange: last.windowRange.prefix(length),
+                                transcriptRange: last.transcriptRange.prefix(length)))
+                    }
+                }
+                if cut < tokens.count {
+                    slices.append(
+                        WindowSlice(
+                            sampleRange: window.range, windowRange: skipped..<result.tokenIds.count,
+                            transcriptRange: cut..<tokens.count))
+                }
+            }
             for i in firstKept..<count {
                 wordTimings.append(words[i])
                 tokenTimings.append(wordTokens[i])
@@ -1445,7 +1480,7 @@ public actor CoherePipeline {
             }
             previousEnd = window.range.upperBound
         }
-        return StitchedWindows(tokens: tokens, wordTimings: wordTimings, tokenTimings: tokenTimings)
+        return StitchedWindows(tokens: tokens, wordTimings: wordTimings, tokenTimings: tokenTimings, slices: slices)
     }
 
     /// Whether `text` reads as a script written without spaces: it has
@@ -1490,6 +1525,7 @@ public actor CoherePipeline {
     /// earlier through the same context, with byte-identical audio at the same
     /// start and the same models and settings, are not decoded again (see
     /// ``CohereWindowReuseContext``). `nil`, the default, decodes every window.
+    /// `scoring` runs only on freshly decoded windows. Its final mapping also covers reuse hits.
     public func transcribeLong(
         audio: [Float],
         models: LoadedModels,
@@ -1501,7 +1537,8 @@ public actor CoherePipeline {
         chunking: ChunkingMode = .automatic,
         skipSilentWindows: Bool = false,
         maxConcurrency: Int = 1,
-        reuse: CohereWindowReuseContext? = nil
+        reuse: CohereWindowReuseContext? = nil,
+        scoring: AlternativeScoring? = nil
     ) async throws -> TranscriptionResult {
         let total0 = CFAbsoluteTimeGetCurrent()
         let settings = try WindowSettings(
@@ -1516,12 +1553,15 @@ public actor CoherePipeline {
         // also the first window of the recording's later, longer calls.
         if audio.count <= windowSamples {
             if skipSilentWindows, Self.isEffectivelySilent(audio[...]) {
+                scoring?.didStitch?([])
                 return Self.emptyResult(since: total0)
             }
-            return try await Self.reusableWindow(
+            let result = try await Self.reusableWindow(
                 audio: audio, start: 0, models: models, settings: settings, melConfig: melExtractor.config,
-                label: nil, timeOffset: 0, reuse: reuse?.cache
+                label: nil, timeOffset: 0, reuse: reuse?.cache, scoring: scoring
             ).result
+            scoring?.singleWindow(samples: audio.indices, tokens: result.tokenIds.indices)
+            return result
         }
 
         // Language detection (`nil`) cannot tell a spaceless script apart, so
@@ -1550,12 +1590,15 @@ public actor CoherePipeline {
                 pipelineLogger.info("Skipped \(ranges.count - kept.count) silent window(s) of \(ranges.count).")
             }
             ranges = kept
-            if ranges.isEmpty { return Self.emptyResult(since: total0) }
+            if ranges.isEmpty {
+                scoring?.didStitch?([])
+                return Self.emptyResult(since: total0)
+            }
         }
 
         let windows = try await Self.decodeWindows(
             ranges, of: audio, models: models, settings: settings,
-            melConfig: melExtractor.config, maxConcurrency: maxConcurrency, reuse: reuse?.cache)
+            melConfig: melExtractor.config, maxConcurrency: maxConcurrency, reuse: reuse?.cache, scoring: scoring)
 
         var encoderSecs: Double = 0
         var decoderSecs: Double = 0
@@ -1571,7 +1614,9 @@ public actor CoherePipeline {
                 alignmentErrors.append("window \(index): \(error)")
             }
         }
-        let stitched = Self.stitchWindows(windows.map { ($0.range, $0.output) }, vocabulary: models.vocabulary)
+        let stitched = Self.stitchWindows(
+            windows.map { ($0.range, $0.output) }, vocabulary: models.vocabulary, mapTokens: scoring?.didStitch != nil)
+        scoring?.didStitch?(stitched.slices)
         let tokens = stitched.tokens
 
         let text: String
@@ -1616,7 +1661,8 @@ public actor CoherePipeline {
         settings: WindowSettings,
         melConfig: CohereMelSpectrogram.Config,
         maxConcurrency: Int,
-        reuse: CohereWindowReuseCache?
+        reuse: CohereWindowReuseCache?,
+        scoring: AlternativeScoring?
     ) async throws -> [(range: Range<Int>, output: WindowOutput)] {
         let width = max(1, min(maxConcurrency, ranges.count))
         let sr = Double(CohereAsrConfig.sampleRate)
@@ -1643,7 +1689,7 @@ public actor CoherePipeline {
                     try Task.checkCancellation()
                     let result = try await reusableWindow(
                         audio: chunk, start: range.lowerBound, models: models, settings: settings,
-                        melConfig: melConfig, label: label, timeOffset: timeOffset, reuse: reuse)
+                        melConfig: melConfig, label: label, timeOffset: timeOffset, reuse: reuse, scoring: scoring)
                     return (index, result)
                 }
             }
@@ -2101,7 +2147,8 @@ public actor CoherePipeline {
         cacheDType: MLMultiArrayDataType,
         useStaticSelfMask: Bool,
         crossKV: MLModel? = nil,
-        scoringSteps: [ScoringStep]? = nil
+        scoringSteps: [ScoringStep]? = nil,
+        windowScoring: WindowScoring? = nil
     ) async throws -> DecodeOutput {
         // One pool per window around the caches, masks and feature wrappers
         // the loop sets up once; each step drains its own pool inside (#1245).
@@ -2121,7 +2168,7 @@ public actor CoherePipeline {
                 cacheDType: cacheDType,
                 useStaticSelfMask: useStaticSelfMask,
                 crossKV: crossKV,
-                scoringSteps: scoringSteps)
+                scoringSteps: scoringSteps, windowScoring: windowScoring)
         }
     }
 
@@ -2161,7 +2208,8 @@ public actor CoherePipeline {
         cacheDType: MLMultiArrayDataType,
         useStaticSelfMask: Bool,
         crossKV: MLModel?,
-        scoringSteps: [ScoringStep]?
+        scoringSteps: [ScoringStep]?,
+        windowScoring: WindowScoring?
     ) throws -> DecodeOutput {
         let cacheShape: [NSNumber] = [
             1,
@@ -2289,26 +2337,20 @@ public actor CoherePipeline {
         var logitBuf: [Float] = []
         var logProbabilities = [[Float]](repeating: [], count: scoringSteps?.count ?? 0)
 
-        for index in 0..<(scoringSteps?.count ?? effectiveMax) {
-            let scoring = scoringSteps?[index]
-            let step = scoring?.position ?? index
+        var original: [Float] = []
+
+        func predict<Result>(
+            step: Int, token: Int, rewind: Bool, read: (MLFeatureProvider) throws -> Result
+        ) throws -> Result {
             // A cancelled transcription stops between steps instead of
             // finishing the window (#1237).
             try Task.checkCancellation()
-            if let scoring {
-                currentToken = scoring.token
-            } else if step < prompt.count {
-                currentToken = prompt[step]
-            }
             // Going back is safe: a step changes only its own slot, so both cache banks still
             // hold the shared beginning. Hide the later slots.
-            if scoring != nil, let mask = staticSelfMask {
+            if rewind, let mask = staticSelfMask {
                 Self.fill(mask, range: step..<cacheLength, with: Self.maskedValue)
             }
-            // Both filters need history through the current input, including forced prompt tokens.
-            if needsPenalties, scoring == nil { allTokens.append(currentToken) }
-
-            inputIdPtr[0] = Int32(currentToken)
+            inputIdPtr[0] = Int32(token)
             posIdPtr[0] = Int32(step)
 
             // Every Core ML object this step hands back is read inside one
@@ -2319,7 +2361,7 @@ public actor CoherePipeline {
             // calls, so every decode step pinned ~0.5 MB of ANE/GPU output
             // and each call grew the footprint by tens of MB (#1245). Only
             // Swift-retained references leave the block.
-            let nextToken: Int = try autoreleasepool { () throws -> Int in
+            return try autoreleasepool {
                 let out: MLFeatureProvider
                 if let state = pingPong, let mask = staticSelfMask {
                     Self.fill(mask, range: step..<(step + 1), with: 0)
@@ -2389,13 +2431,34 @@ public actor CoherePipeline {
                         vCaches[i] = vOut
                     }
                 }
+                return try read(out)
+            }
+        }
+
+        func readLogits(_ out: MLFeatureProvider) throws -> MLMultiArray {
+            guard let logits = out.featureValue(for: "logits")?.multiArrayValue else {
+                throw CohereAsrError.decodingFailed("Decoder output missing 'logits'")
+            }
+            return logits
+        }
+
+        for index in 0..<(scoringSteps?.count ?? effectiveMax) {
+            let scoring = scoringSteps?[index]
+            let step = scoring?.position ?? index
+            if let scoring {
+                currentToken = scoring.token
+            } else if step < prompt.count {
+                currentToken = prompt[step]
+            }
+            // Both filters need history through the current input, including forced prompt tokens.
+            if needsPenalties, scoring == nil { allTokens.append(currentToken) }
+
+            let nextToken = try predict(step: step, token: currentToken, rewind: scoring != nil) { out in
                 if step < prompt.count - 1 {
                     // Prompt-feeding step: output logits are discarded and the next input is forced.
                     return prompt[step + 1]
                 }
-                guard let logits = out.featureValue(for: "logits")?.multiArrayValue else {
-                    throw CohereAsrError.decodingFailed("Decoder output missing 'logits'")
-                }
+                let logits = try readLogits(out)
                 if let scoring {
                     Self.copyLogitsFloat32(logits, into: &logitBuf)
                     let row = CohereWordAligner.logSoftmaxRows(logitBuf, frames: 1, vocabSize: logitBuf.count)
@@ -2405,7 +2468,7 @@ public actor CoherePipeline {
                     logProbabilities[index] = scoring.targets.map { row[$0] }
                     return currentToken
                 }
-                if !needsPenalties && logits.dataType == .float32 {
+                if windowScoring == nil && !needsPenalties && logits.dataType == .float32 {
                     // Plain greedy: argmax straight off the output buffer, same
                     // vDSP call (and tie / NaN behaviour) as the penalty path.
                     let count = logits.count
@@ -2413,9 +2476,17 @@ public actor CoherePipeline {
                     return Self.argmax(ptr, count: count)
                 }
                 Self.copyLogitsFloat32(logits, into: &logitBuf)
+                // The raw distribution is needed only until we know which token the filters chose.
+                let raw =
+                    windowScoring == nil
+                    ? nil : CohereWordAligner.logSoftmaxRows(logitBuf, frames: 1, vocabSize: logitBuf.count)
                 Self.applyRepetitionPenalty(&logitBuf, history: allTokens, penalty: repetitionPenalty)
                 Self.applyNoRepeatNgram(&logitBuf, history: allTokens, n: noRepeatNgram)
-                return Self.argmax(logitBuf)
+                let chosen = Self.argmax(logitBuf)
+                if let raw, chosen != CohereAsrConfig.SpecialTokens.eosToken {
+                    original.append(raw[chosen])
+                }
+                return chosen
             }
             if scoring != nil { continue }
 
@@ -2428,6 +2499,22 @@ public actor CoherePipeline {
             }
 
             currentToken = nextToken
+        }
+
+        if let windowScoring {
+            try Task.checkCancellation()
+            let alternatives = try windowScoring.alternatives(outputTokens)
+            let gains = try Self.scoreAlternatives(
+                alternatives, tokens: outputTokens, original: original, prompt: prompt, cacheLength: cacheLength,
+                vocabulary: windowScoring.vocabulary
+            ) { position, token in
+                try predict(step: position, token: token, rewind: true) { out in
+                    Self.copyLogitsFloat32(try readLogits(out), into: &logitBuf)
+                    return CohereWordAligner.logSoftmaxRows(logitBuf, frames: 1, vocabSize: logitBuf.count)
+                }
+            }
+            try Task.checkCancellation()
+            try windowScoring.receive(outputTokens, alternatives, gains)
         }
 
         return DecodeOutput(tokens: outputTokens, hitCap: !sawEos, logProbabilities: logProbabilities)

@@ -301,6 +301,51 @@ let totals = scores.map { $0.reduce(0, +) }
 - Choosing candidates, tokenizing them and setting thresholds is up to the
   caller.
 
+#### Comparing alternatives during transcription
+
+Pass `scoring` to `transcribe` or `transcribeLong` when you can propose
+replacements as soon as each window's tokens are available. For example,
+to compare a proposed first token and up to five tokens of context:
+
+```swift
+let scoring = CoherePipeline.AlternativeScoring(
+    alternatives: { _, ids in
+        guard !ids.isEmpty else { return [] }
+        return [.init(range: 0..<1, tokens: [proposedID], followingTokenCount: 5, minimumGain: -4)]
+    },
+    receive: { samples, ids, requests, gains in
+        for (request, gain) in zip(requests, gains) {
+            if let gain { print(samples, ids[request.range], request.tokens, gain) }
+        }
+    },
+    didStitch: { slices in
+        for slice in slices {
+            print(slice.sampleRange, slice.windowRange, slice.transcriptRange)
+        }
+    })
+let result = try await pipeline.transcribeLong(audio: samples, models: models, scoring: scoring)
+```
+
+The transcript stays unchanged. Each gain compares the replacement to the
+original tokens in that window, including the requested following tokens on
+both paths. Scores use natural logs without anti-loop filters. A gain of zero
+means a tie. A nil entry means the gain was at or below the requested limit
+or the replacement and context did not fit the decoder cache.
+
+The callbacks run synchronously and may overlap across windows. Keep them
+short and synchronize any shared storage. Errors propagate to the caller.
+A reuse hit skips both scoring callbacks. Keep scores in the app for the
+same recording, settings and candidates, or omit `reuse` to score again.
+The final mapping includes reused windows. Only apply replacements wholly
+inside a retained `windowRange`. Add the difference between the two ranges'
+lower bounds (transcript minus window) to get final token indices. Following
+context was scored before stitching and can extend beyond the retained range.
+
+Scoring retains one log probability per emitted token and replays one decoder
+step per distinct starting position, then shares common prefixes of surviving
+alternatives. It runs inside the decoder time reported for each window.
+Omitting `scoring` skips probability collection, replay and token mapping.
+
 ### fp16 `pow` on the Neural Engine (#1242)
 
 The first 2.0 exports squared the RMSNorm input with the Core ML `pow` op in
