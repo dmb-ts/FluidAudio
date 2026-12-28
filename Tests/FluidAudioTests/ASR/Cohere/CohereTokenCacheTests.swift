@@ -22,18 +22,6 @@ final class CohereTokenCacheTests: XCTestCase {
         }
     }
 
-    func testBucketMaximaBoundOnlyTheirOwnTokens() throws {
-        var cache = CohereTokenCache(capacity: 3, steps: 1, strategy: .buckets)
-        let row: [Float] = [-8, -4, -5, -2, -3, -5, -7]
-        cache.append(row)
-        let maxima: [Float] = [-2, -3, -5]
-        for token in row.indices {
-            let result = try XCTUnwrap(cache.lookup(step: 0, token: token))
-            XCTAssertEqual(result.value, maxima[token % 3])
-            XCTAssertEqual(result.exact, [2, 3, 4].contains(token))
-        }
-    }
-
     func testUnexpectedRowWidthDoesNotShiftLaterScores() {
         var cache = CohereTokenCache(capacity: 1, steps: 3)
         cache.append([-4, -1])
@@ -45,25 +33,23 @@ final class CohereTokenCacheTests: XCTestCase {
 
     func testLimitsAndInvalidLookups() throws {
         let row: [Float] = [-1, -3]
-        for strategy in [CohereTokenCache.Strategy.topK, .buckets] {
-            var empty = CohereTokenCache(capacity: 0, steps: 1, strategy: strategy)
-            empty.append(row)
-            XCTAssertNil(empty.lookup(step: 0, token: 0))
+        var empty = CohereTokenCache(capacity: 0, steps: 1)
+        empty.append(row)
+        XCTAssertNil(empty.lookup(step: 0, token: 0))
 
-            var cache = CohereTokenCache(capacity: .max, steps: 1, strategy: strategy)
-            XCTAssertNil(cache.lookup(step: 0, token: 0))
-            cache.append(row)
-            cache.append(row)
-            XCTAssertNil(cache.lookup(step: -1, token: 0))
-            XCTAssertNil(cache.lookup(step: 1, token: 0))
-            XCTAssertNil(cache.lookup(step: .max, token: 0))
-            XCTAssertNil(cache.lookup(step: 0, token: -1))
-            XCTAssertNil(cache.lookup(step: 0, token: row.count))
-            for token in row.indices {
-                let result = try XCTUnwrap(cache.lookup(step: 0, token: token))
-                XCTAssertTrue(result.exact)
-                XCTAssertEqual(result.value, row[token])
-            }
+        var cache = CohereTokenCache(capacity: .max, steps: 1)
+        XCTAssertNil(cache.lookup(step: 0, token: 0))
+        cache.append(row)
+        cache.append(row)
+        XCTAssertNil(cache.lookup(step: -1, token: 0))
+        XCTAssertNil(cache.lookup(step: 1, token: 0))
+        XCTAssertNil(cache.lookup(step: .max, token: 0))
+        XCTAssertNil(cache.lookup(step: 0, token: -1))
+        XCTAssertNil(cache.lookup(step: 0, token: row.count))
+        for token in row.indices {
+            let result = try XCTUnwrap(cache.lookup(step: 0, token: token))
+            XCTAssertTrue(result.exact)
+            XCTAssertEqual(result.value, row[token])
         }
     }
 }

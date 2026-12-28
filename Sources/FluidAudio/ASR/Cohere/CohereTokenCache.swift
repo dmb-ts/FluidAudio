@@ -1,8 +1,6 @@
 /// Bounded per-window log probabilities. A miss supplies an upper bound for pruning,
 /// never a substitute for the token's actual score.
 struct CohereTokenCache {
-    enum Strategy { case topK, buckets }
-
     private struct Entry {
         let token: Int32
         let value: Float
@@ -10,15 +8,13 @@ struct CohereTokenCache {
 
     private let capacity: Int
     private var steps: Int
-    private let strategy: Strategy
     private var vocabulary = 0
     private var width = 0
     private var entries: [Entry] = []
 
-    init(capacity: Int, steps: Int, strategy: Strategy = .topK) {
+    init(capacity: Int, steps: Int) {
         self.capacity = capacity
         self.steps = steps
-        self.strategy = strategy
     }
 
     mutating func append(_ row: [Float]) {
@@ -43,25 +39,13 @@ struct CohereTokenCache {
         guard width < vocabulary else { return }
         entries.withUnsafeMutableBufferPointer { buffer in
             let slots = UnsafeMutableBufferPointer(rebasing: buffer[base...])
-            switch strategy {
-            case .topK:
-                // The min-heap root is the tightest bound for every omitted token.
-                for parent in (0..<(width / 2)).reversed() {
-                    Self.siftDown(slots, from: parent)
-                }
-                for token in width..<vocabulary where row[token] > slots[0].value {
-                    slots[0] = Entry(token: Int32(token), value: row[token])
-                    Self.siftDown(slots, from: 0)
-                }
-            case .buckets:
-                var bucket = 0
-                for token in width..<vocabulary {
-                    if row[token] > slots[bucket].value {
-                        slots[bucket] = Entry(token: Int32(token), value: row[token])
-                    }
-                    bucket += 1
-                    if bucket == width { bucket = 0 }
-                }
+            // The min-heap root is the tightest bound for every omitted token.
+            for parent in (0..<(width / 2)).reversed() {
+                Self.siftDown(slots, from: parent)
+            }
+            for token in width..<vocabulary where row[token] > slots[0].value {
+                slots[0] = Entry(token: Int32(token), value: row[token])
+                Self.siftDown(slots, from: 0)
             }
         }
     }
@@ -84,10 +68,7 @@ struct CohereTokenCache {
             return nil
         }
         let base = step * width
-        if width == vocabulary || strategy == .buckets {
-            let entry = entries[base + token % width]
-            return (entry.value, entry.token == token)
-        }
+        if width == vocabulary { return (entries[base + token].value, true) }
         for index in base..<(base + width) where entries[index].token == token {
             return (entries[index].value, true)
         }
