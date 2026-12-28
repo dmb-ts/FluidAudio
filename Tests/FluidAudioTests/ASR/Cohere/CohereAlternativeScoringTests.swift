@@ -23,6 +23,32 @@ final class CohereAlternativeScoringTests: XCTestCase {
         XCTAssertEqual(stitched.slices.map(\.windowRange), [0..<6, 5..<7])
         XCTAssertEqual(stitched.slices.map(\.transcriptRange), [0..<6, 6..<8])
         XCTAssertTrue(CoherePipeline.stitchWindows(windows, vocabulary: [:]).slices.isEmpty)
+
+        // The third seam drops the entire second slice and trims the first.
+        let third = (720_000..<960_000, window([1, 2, 3, 4, 9]))
+        let revised = CoherePipeline.stitchWindows(windows + [third], vocabulary: [:], mapTokens: true)
+        XCTAssertEqual(revised.tokens, [1, 2, 3, 4, 9])
+        XCTAssertEqual(revised.slices.map(\.sampleRange), [windows[0].0, third.0])
+        XCTAssertEqual(revised.slices.map(\.windowRange), [0..<4, 4..<5])
+        XCTAssertEqual(revised.slices.map(\.transcriptRange), [0..<4, 4..<5])
+    }
+
+    func testTokenScoringInputValidation() async throws {
+        let models = try await loadModels()
+        let audio = try speech("03-diff-explanation-16.9s.wav")
+        let pipeline = CoherePipeline()
+        let empty = try await pipeline.tokenLogProbabilities(audio: audio, sequences: [[], []], models: models)
+        XCTAssertEqual(empty, [[], []])
+
+        let token = CohereAsrConfig.SpecialTokens.eosToken
+        let prompt = try models.model.promptSequence(language: .english)
+        let tooLong = [Int](repeating: token, count: models.cacheLength - prompt.count + 2)
+        for (samples, ids) in [(audio, [-1]), (audio, tooLong), ([], [token])] {
+            do {
+                _ = try await pipeline.tokenLogProbabilities(audio: samples, sequences: [ids], models: models)
+                XCTFail("Expected invalidInput for \(samples.count) samples and \(ids.count) tokens")
+            } catch CohereAsrError.invalidInput {}
+        }
     }
 
     func testGainsMatchStandaloneScoring() async throws {
@@ -33,8 +59,11 @@ final class CohereAlternativeScoringTests: XCTestCase {
         let ids = plain.tokenIds
         guard ids.count > 12 else { return XCTFail("Expected a complete speech window") }
         let last = ids.count - 1
+        let different = try XCTUnwrap(ids.first { $0 != ids[5] })
         let requests: [CoherePipeline.TokenAlternative] = [
             .init(range: 3..<5, tokens: [ids[6], ids[7]], followingTokenCount: 3),
+            // After two shared tokens, branch away from the original following token and continue both paths.
+            .init(range: 3..<5, tokens: [ids[6], ids[7], different], followingTokenCount: 3),
             .init(range: 0..<1, tokens: [ids[1]], followingTokenCount: 2),
             .init(range: 3..<5, tokens: [ids[6], ids[8], ids[9]], followingTokenCount: 3),
             .init(range: last..<ids.count, tokens: [ids[1]], followingTokenCount: 2),
