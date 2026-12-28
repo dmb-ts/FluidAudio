@@ -36,11 +36,15 @@ extension CoherePipeline {
     /// Different windows can call concurrently. A thrown error aborts transcription, but earlier
     /// windows may already have delivered scores. Reuse hits skip both scoring callbacks.
     public struct AlternativeScoring: Sendable {
+        let tokenCacheCapacity: Int
         let alternatives: @Sendable (Range<Int>, [Int]) throws -> [TokenAlternative]
         let receive: @Sendable (Range<Int>, [Int], [TokenAlternative], [Double?]) throws -> Void
         let didStitch: (@Sendable ([WindowSlice]) -> Void)?
 
         /// - Parameters:
+        ///   - tokenCacheCapacity: Maximum probability entries to retain per emitted token.
+        ///     Nonpositive values disable retention. Larger values can reduce decoder replay.
+        ///     Each concurrent window uses its own temporary storage. Scores are unchanged.
         ///   - alternatives: Given a fresh window's sample range and token IDs, return replacements to compare.
         ///   - receive: The same range and IDs, the requested replacements, and gains in request order.
         ///     Gain is the replacement's summed natural log probability minus the original's, including
@@ -48,10 +52,12 @@ extension CoherePipeline {
         ///     gain did not exceed the limit or the sequence exceeded decoder capacity.
         ///   - didStitch: Final token mapping, including reused windows. Empty contributions are omitted.
         public init(
+            tokenCacheCapacity: Int = 0,
             alternatives: @escaping @Sendable (Range<Int>, [Int]) throws -> [TokenAlternative],
             receive: @escaping @Sendable (Range<Int>, [Int], [TokenAlternative], [Double?]) throws -> Void,
             didStitch: (@Sendable ([WindowSlice]) -> Void)? = nil
         ) {
+            self.tokenCacheCapacity = max(0, tokenCacheCapacity)
             self.alternatives = alternatives
             self.receive = receive
             self.didStitch = didStitch

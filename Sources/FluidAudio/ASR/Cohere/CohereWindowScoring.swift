@@ -1,10 +1,10 @@
 @available(macOS 14, iOS 17, *)
 extension CoherePipeline {
-    /// Replay the input immediately before each distinct start, then feed only surviving prefixes.
+    /// Replay a start only if its cached first-token scores cannot settle all requests.
     /// The caller supplies the same decoder step used during transcription, with later slots masked.
     static func scoreAlternatives(
         _ alternatives: [TokenAlternative], tokens: [Int], original: [Float],
-        prompt: [Int], cacheLength: Int, vocabulary: [Int: String],
+        prompt: [Int], cacheLength: Int, vocabulary: [Int: String], cache: CohereTokenCache? = nil,
         predict: (_ position: Int, _ token: Int) throws -> [Float]
     ) throws -> [Double?] {
         struct Path {
@@ -48,12 +48,27 @@ extension CoherePipeline {
             var pending = [Branch(depth: 0, input: input, sum: 0, paths: paths)]
             while let branch = pending.popLast() {
                 let depth = branch.depth
-                let row = try predict(prompt.count - 1 + start + depth, branch.input)
+                var row: [Float]?
                 for (token, group) in Dictionary(grouping: branch.paths, by: { $0.sequence[depth] }) {
-                    guard row.indices.contains(token) else {
-                        throw CohereAsrError.decodingFailed("Token id outside the decoder logits")
+                    let value: Float
+                    if depth == 0, row == nil, let hit = cache?.lookup(step: start, token: token),
+                        hit.exact
+                            || group.allSatisfy({
+                                Double(hit.value) - $0.baseline <= alternatives[$0.index].minimumGain
+                            })
+                    {
+                        // A bound can eliminate a group, but must never contribute to a score.
+                        guard hit.exact else { continue }
+                        value = hit.value
+                    } else {
+                        // The first unresolved group pays for one prediction shared by all remaining groups.
+                        if row == nil { row = try predict(prompt.count - 1 + start + depth, branch.input) }
+                        guard let row, row.indices.contains(token) else {
+                            throw CohereAsrError.decodingFailed("Token id outside the decoder logits")
+                        }
+                        value = row[token]
                     }
-                    let sum = branch.sum + Double(row[token])
+                    let sum = branch.sum + Double(value)
                     var continuing: [Path] = []
                     for path in group {
                         // Remaining log probabilities cannot increase this upper bound.

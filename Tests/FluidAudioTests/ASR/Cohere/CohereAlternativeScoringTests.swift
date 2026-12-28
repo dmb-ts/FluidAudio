@@ -1,5 +1,6 @@
 import Foundation
 import XCTest
+import os
 
 @testable import FluidAudio
 
@@ -69,6 +70,55 @@ final class CohereAlternativeScoringTests: XCTestCase {
         XCTAssertEqual(checked.text, plain.text)
         XCTAssertEqual(checked.wordTimings?.map(\.startTime), plain.wordTimings?.map(\.startTime))
         await fulfillment(of: [received], timeout: 1)
+    }
+
+    func testCachedScoresMatchReplayAcrossThresholds() async throws {
+        let models = try await loadModels()
+        let audio = try speech("03-diff-explanation-16.9s.wav")
+        let pipeline = CoherePipeline()
+        let plain = try await pipeline.transcribe(audio: audio, models: models)
+        let ids = plain.tokenIds
+        var candidates: [CoherePipeline.TokenAlternative] = []
+        for i in ids.indices {
+            for (j, token) in ids.prefix(16).enumerated() {
+                candidates.append(
+                    .init(
+                        range: i..<(i + 1), tokens: [token], followingTokenCount: j == 0 ? 2 : 0,
+                        minimumGain: j.isMultiple(of: 2) ? -8 : -4))
+            }
+        }
+        let requests = candidates
+        XCTAssertGreaterThan(requests.count, 500)
+        func gains(_ capacity: Int) async throws -> [Double?] {
+            let result = OSAllocatedUnfairLock(initialState: [Double?]())
+            let scoring = CoherePipeline.AlternativeScoring(
+                tokenCacheCapacity: capacity,
+                alternatives: { _, tokens in
+                    XCTAssertEqual(tokens, ids)
+                    return requests
+                },
+                receive: { _, _, _, values in result.withLock { $0 = values } })
+            let decoded = try await pipeline.transcribe(audio: audio, models: models, scoring: scoring)
+            XCTAssertEqual(decoded.tokenIds, ids)
+            XCTAssertEqual(decoded.text, plain.text)
+            let values = result.withLock { $0 }
+            XCTAssertEqual(values.count, requests.count)
+            return values
+        }
+
+        let reference = try await gains(0)
+        XCTAssertTrue(reference.contains(nil))
+        XCTAssertTrue(reference.contains { $0 != nil })
+        for capacity in [1, 8, 64] {
+            let cached = try await gains(capacity)
+            for (actual, expected) in zip(cached, reference) {
+                if let expected {
+                    XCTAssertEqual(try XCTUnwrap(actual), expected, accuracy: 1e-4)
+                } else {
+                    XCTAssertNil(actual)
+                }
+            }
+        }
     }
 
     func testConcurrentWindowsAndReuse() async throws {

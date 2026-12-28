@@ -47,6 +47,32 @@ final class CohereWindowScoringTests: XCTestCase {
         XCTAssertEqual(gains, [nil, -2, nil, nil, nil])
     }
 
+    func testCachedFirstTokenAndBoundSkipReplayUnlessAnotherCandidateNeedsIt() throws {
+        var cache = CohereTokenCache(capacity: 2, steps: 1)
+        let row: [Float] = [-10, -1, -3, -9]
+        cache.append(row)
+        func score(_ limit: Double, steps: inout [Int]) throws -> [Double?] {
+            try CoherePipeline.scoreAlternatives(
+                [
+                    .init(range: 0..<1, tokens: [1, 2]),
+                    .init(range: 0..<1, tokens: [2]),
+                    .init(range: 0..<1, tokens: [3], minimumGain: limit),
+                    .init(range: 0..<1, tokens: [0], minimumGain: -2),
+                ], tokens: [1], original: [-1], prompt: [7, 4], cacheLength: 4,
+                vocabulary: [0: "A", 1: "B", 2: "C", 3: "D"], cache: cache
+            ) { position, _ in
+                steps.append(position)
+                return row
+            }
+        }
+        var steps: [Int] = []
+        XCTAssertEqual(try score(-2, steps: &steps), [-3, -2, nil, nil])
+        XCTAssertEqual(steps, [2])
+        steps.removeAll()
+        XCTAssertEqual(try score(-9, steps: &steps), [-3, -2, -8, nil])
+        XCTAssertEqual(steps, [1, 2])
+    }
+
     func testInvalidRequestsFailBeforeReplayingAnyTokens() {
         let invalid = [
             Alternative(range: -1..<1, tokens: [1]),

@@ -309,6 +309,7 @@ to compare a proposed first token and up to five tokens of context:
 
 ```swift
 let scoring = CoherePipeline.AlternativeScoring(
+    tokenCacheCapacity: 32,
     alternatives: { _, ids in
         guard !ids.isEmpty else { return [] }
         return [.init(range: 0..<1, tokens: [proposedID], followingTokenCount: 5, minimumGain: -4)]
@@ -341,10 +342,20 @@ inside a retained `windowRange`. Add the difference between the two ranges'
 lower bounds (transcript minus window) to get final token indices. Following
 context was scored before stitching and can extend beyond the retained range.
 
-Scoring retains one log probability per emitted token and replays one decoder
-step per distinct starting position, then shares common prefixes of surviving
-alternatives. It runs inside the decoder time reported for each window.
-Omitting `scoring` skips probability collection, replay and token mapping.
+By default scoring keeps one log probability per emitted token and replays
+the decoder once per distinct starting position. A positive
+`tokenCacheCapacity` lets the decoder retain up to that many extra entries
+per step. It can skip a replay when it knows the requested first token's
+score or can prove the gain cannot exceed the limit. Unresolved requests
+share one replay per start. Surviving sequences share common prefixes.
+The setting affects memory and speed only.
+
+Allow eight bytes per entry per decoder step per concurrent window. For
+example, capacity 32 and 256 steps reserve about 64 KiB per window for
+entries. The decoder releases them with the window. Zero (the default)
+and negative capacities disable this storage. Scoring time is included in
+decoder time. Omitting `scoring` skips probability collection, replay and
+token mapping.
 
 ### fp16 `pow` on the Neural Engine (#1242)
 

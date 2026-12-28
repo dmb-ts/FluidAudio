@@ -2338,6 +2338,8 @@ public actor CoherePipeline {
         var logProbabilities = [[Float]](repeating: [], count: scoringSteps?.count ?? 0)
 
         var original: [Float] = []
+        let capacity = windowScoring?.callbacks.tokenCacheCapacity ?? 0
+        var tokenCache = capacity > 0 ? CohereTokenCache(capacity: capacity, steps: effectiveMax) : nil
 
         func predict<Result>(
             step: Int, token: Int, rewind: Bool, read: (MLFeatureProvider) throws -> Result
@@ -2485,6 +2487,7 @@ public actor CoherePipeline {
                 let chosen = Self.argmax(logitBuf)
                 if let raw, chosen != CohereAsrConfig.SpecialTokens.eosToken {
                     original.append(raw[chosen])
+                    tokenCache?.append(raw)
                 }
                 return chosen
             }
@@ -2506,7 +2509,7 @@ public actor CoherePipeline {
             let alternatives = try windowScoring.alternatives(outputTokens)
             let gains = try Self.scoreAlternatives(
                 alternatives, tokens: outputTokens, original: original, prompt: prompt, cacheLength: cacheLength,
-                vocabulary: windowScoring.vocabulary
+                vocabulary: windowScoring.vocabulary, cache: tokenCache
             ) { position, token in
                 try predict(step: position, token: token, rewind: true) { out in
                     Self.copyLogitsFloat32(try readLogits(out), into: &logitBuf)
