@@ -1066,8 +1066,8 @@ public actor CoherePipeline {
     /// and may stop early. To score the end of the transcript, append `CohereAsrConfig.SpecialTokens.eosToken`
     /// if it fits in the KV cache. `tokenIds` omits this token. Shared beginnings are reused, so pass all
     /// variants of a window in one call. `language` and `transcriptMode` should match the
-    /// transcription; `repetitionPenalty` and `noRepeatNgram` are not applied. Audio beyond 35 s is
-    /// cut off as in `transcribe`.
+    /// transcription; `repetitionPenalty` and `noRepeatNgram` are not applied. Pass at most 35 s of audio.
+    /// Longer inputs affect feature normalization even though the encoder uses only the first 3,500 frames.
     ///
     /// Throws `CohereAsrError.invalidInput` for a token id outside the vocabulary, a sequence that
     /// does not fit the KV cache, audio too short for mel features, or `language: nil` on 03-2026.

@@ -333,6 +333,10 @@ both paths. Scores use natural logs without anti-loop filters. A gain of zero
 means a tie. A nil entry means the gain was at or below the requested limit
 or the replacement and context did not fit the decoder cache.
 
+Following context stops at the last emitted token and excludes the end-of-sequence
+token. Shorter replacements can score higher simply because they sum fewer
+log probabilities, especially at the end of a window.
+
 The callbacks run synchronously and may overlap across windows. Keep them
 short and synchronize any shared storage. Errors propagate to the caller.
 A reuse hit skips both scoring callbacks. Keep scores in the app for the
